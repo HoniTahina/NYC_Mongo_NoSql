@@ -304,3 +304,111 @@ comments, qui fait référence.
 
 ## Partie 5 — Transaction ACID multi-documents
 **Q19.**
+
+Prérequis : instance en replica set démarrée séparément (conteneur mongo-rs,
+port 27018), avec réimport de movies et comments.
+
+**CAS 1 — Transaction réussie (commit) :**
+
+Commentaire testé : _id: ObjectId("5a9427648b0beebeb69579e7")
+Film associé : _id: ObjectId("573a1390f29313caabcd4323"), "The Land Beyond the Sunset"
+
+session.startTransaction() → deleteOne(commentaire) + updateOne($inc: -1) → commitTransaction()
+
+Vérifications après commit :
+- db.comments.findOne({_id: ...}) → null (commentaire bien supprimé)
+- db.movies.findOne({_id: ...}) → num_mflix_comments: 1 (décrémenté)
+
+**CAS 2 — Transaction annulée (abort volontaire) :**
+
+Un deuxième commentaire (avec film valide) est supprimé, puis une erreur est
+levée volontairement AVANT le commit → abortTransaction() déclenché.
+
+Vérification après abort :
+- db.comments.findOne({_id: ...}) → toujours présent (non-null)
+→ Preuve que le deleteOne exécuté avant l'erreur a bien été annulé dans son
+intégralité, malgré son exécution apparente dans le flux du code.
+
+**Ce que garantit chaque lettre ACID ici :**
+
+- Atomicity : suppression + décrément forment un tout indivisible — le CAS 2
+  démontre que même une opération déjà "exécutée" (le deleteOne) est annulée
+  si la transaction échoue avant le commit.
+- Consistency : num_mflix_comments reste toujours synchronisé avec le nombre
+  réel de commentaires, jamais dans un état intermédiaire incohérent.
+- Isolation : aucune requête concurrente ne peut observer un état partiel
+  (commentaire supprimé sans compteur décrémenté, ou l'inverse) pendant
+  l'exécution de la transaction.
+- Durability : une fois commitTransaction() validé (CAS 1), le changement
+  est définitivement persisté, même en cas de panne immédiatement après.
+
+## Partie 6 — Réflexion
+ 
+**R1. Ce que le SGBD ne fait plus pour vous**
+ 
+Au vu de la Partie 1, la responsabilité de l'**intégrité référentielle** passe entièrement du SGBD vers l'application. Contrairement à une base relationnelle où une contrainte de clé étrangère empêcherait la création d'un commentaire pointant vers un film inexistant (ou déclencherait une suppression en cascade), MongoDB n'offre aucune garantie de ce type. Le chiffre le prouve : **9224 commentaires sur 50304 (Q2) pointent vers un film qui n'existe pas**, soit :
+```
+9224 / 50304 × 100 ≈ 18,34 %
+```
+— près d'un commentaire sur cinq est orphelin.
+ 
+Deux stratégies pour éviter ce problème côté application :
+1. **Vérifier l'existence du film avant chaque insertion de commentaire** (un `findOne` sur `movies._id` avant le `insertOne` sur `comments`) — coûte une requête réseau supplémentaire à chaque écriture (latence, charge accrue), mais garantit l'intégrité au moment de la création.
+2. **Utiliser une transaction ACID multi-documents** (comme en Q19) pour lier la création du commentaire à une vérification atomique du film — plus robuste contre les race conditions, mais ajoute la complexité et le coût de performance des transactions (10-40 % vs write simple, cf. cours), et nécessite un replica set.
+Aucune des deux stratégies n'élimine le risque a posteriori (un film supprimé après coup laisse quand même des commentaires orphelins) — une purge périodique reste nécessaire en complément.
+ 
+**R2. Embed vs reference — la borne**
+ 
+Pour la relation film ↔ commentaires, référencer est le bon choix. Le film le plus commenté (*The Taking of Pelham 1 2 3*) porte **161 commentaires** (Q15). Un commentaire pèse environ **270 octets** (mesuré via `Object.bsonsize` sur un document `comments`). Si l'on imbriquait tous les commentaires du film le plus actif, le tableau embarqué atteindrait environ :
+```
+161 × 270 ≈ 43 470 octets ≈ 42,5 Ko
+```
+— soit à peine **0,26 %** de la limite BSON de 16 Mo.
+ 
+Ce n'est donc **pas** la limite des 16 Mo qui tranche ici — même le film le plus commenté du catalogue en est extraordinairement loin. La vraie raison de choisir reference plutôt qu'embed est **structurelle**, pas liée à la taille : les commentaires ont une **existence propre** (un utilisateur consulte parfois un commentaire isolément, via une recherche ou une modération globale, indépendamment du film), sont écrits **fréquemment et indépendamment** du film (un nouveau commentaire ne doit pas nécessiter de réécrire tout le document film), et représentent une relation **1:beaucoup non bornée dans le temps** — un film ancien continue d'accumuler des commentaires indéfiniment.
+ 
+On imbriquerait quand même dans un cas précis : pour un **sous-ensemble borné et à usage spécifique**, comme le Subset Pattern appliqué en Q18 — embarquer seulement les 3 commentaires les plus récents pour un affichage rapide en aperçu, tout en gardant la collection `comments` complète comme source de vérité.
+ 
+**R3. ESR — vérifié par l'expérience**
+ 
+Réexpliqué avec mes mots : l'ordre Equality → Sort → Range est optimal car un index B-Tree trie physiquement ses entrées champ par champ dans l'ordre déclaré. Placer l'égalité en premier permet d'isoler immédiatement un sous-ensemble compact de l'index ; placer le tri en second exploite le fait que ce sous-ensemble est déjà rangé dans le bon ordre, sans calcul supplémentaire ; placer la plage en dernier filtre finement ce sous-ensemble déjà trié.
+ 
+Second index créé (mauvais ordre) :
+```javascript
+db.movies.createIndex({ genres: 1, year: 1, "imdb.rating": -1 })
+```
+ 
+Requête forcée avec `.hint()` :
+```javascript
+db.movies.find(
+  { genres: "Drama", year: { $gte: 2000 } }
+).sort({ "imdb.rating": -1 }).hint({ genres: 1, year: 1, "imdb.rating": -1 }).explain("executionStats")
+```
+ 
+| Métrique | Bon ordre ESR (Q8) | Mauvais ordre (R3) |
+|---|---|---|
+| Index | `{ genres:1, "imdb.rating":-1, year:1 }` | `{ genres:1, year:1, "imdb.rating":-1 }` |
+| `winningPlan` | `FETCH → IXSCAN` (pas de SORT) | `FETCH → SORT → IXSCAN` |
+| Stage SORT ? | Non | **Oui** |
+| `totalKeysExamined` | 7834 | 7761 |
+| `totalDocsExamined` | 7761 | 7761 |
+| `executionTimeMillis` | 150 ms | 121 ms |
+ 
+**(a)** Oui, un stage `SORT` apparaît bien avec le mauvais ordre — visible dans `winningPlan.inputStage.stage: 'SORT'`, avec `sortPattern: { 'imdb.rating': -1 }`, opérant sur les 7761 documents déjà récupérés par l'`IXSCAN`.
+ 
+**(b)** Contre-intuitivement, le mauvais ordre est ici **plus rapide en temps brut** (121 ms vs 150 ms) — mais c'est trompeur : `totalKeysExamined` est quasiment identique (7761 vs 7834), donc le vrai coût du `SORT` supplémentaire ne se voit pas dans ces métriques déterministes à ce volume. Le `SORT` opère en mémoire sur `totalDataSizeSorted: 625437` octets (~610 Ko) — largement sous la limite mémoire, donc rapide ici. Mais ce coût grandirait fortement avec un volume de résultats plus important, jusqu'à risquer de dépasser la limite mémoire.
+ 
+**(c)** Si le tri en mémoire dépasse les **32 Mo** autorisés par défaut, MongoDB lève une erreur explicite de dépassement mémoire, **sauf si `allowDiskUse: true`** est spécifié dans la requête, auquel cas MongoDB déverse le tri sur disque (plus lent, mais fonctionnel) plutôt que d'échouer.
+ 
+**R4. Patterns — le bénéfice et sa facture**
+ 
+Le champ `num_mflix_comments` illustre le Computed Pattern. Le **bénéfice** se mesure en évitant un recomptage coûteux à l'affichage : sans ce pattern, chaque consultation d'un film parmi les **14245** ayant au moins un commentaire (Q3) nécessiterait un `countDocuments` sur `comments` — un coût multiplié par le nombre de vues, alors qu'avec le pattern, la lecture du film suffit.
+ 
+Le **risque** est tout aussi chiffrable et sévère : sur les **15740** films portant le champ (Q4a), **12244** avaient un compteur incohérent avec la réalité (Q16), soit :
+```
+12244 / 15740 × 100 ≈ 77,79 %
+```
+— plus des trois quarts des compteurs pré-calculés étaient faux avant correction.
+ 
+**Conclusion** : ce pattern n'est acceptable en production qu'à la condition d'un **mécanisme de synchronisation systématique et fiable** (transaction ACID à chaque écriture liée, comme en Q19, ou un job de réconciliation périodique comme celui de Q16-Q17) — sans cela, le gain de performance en lecture se paie d'une dérive silencieuse et massive de la donnée affichée, comme le prouve le taux de 77,79 % observé ici.
+
