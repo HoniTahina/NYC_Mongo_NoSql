@@ -540,4 +540,608 @@ db.trips.aggregate([
   { _id: 'E 17 St & Broadway', n: 86 }
 ]
 ```
+ ### B2 — Qualité de données et optimiseur
+ 
+**Q18.**
+ 
+```javascript
+db.trips.countDocuments({ "birth year": { $type: "string" } })
+```
+```
+1989
+```
+ 
+```javascript
+db.trips.countDocuments({ "birth year": { $type: "int" } })
+```
+```
+8011
+```
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: { type: { $type: "$birth year" }, usertype: "$usertype" }, n: { $sum: 1 } } }
+])
+```
+```javascript
+[
+  { _id: { type: 'int', usertype: 'Subscriber' }, n: 8011 },
+  { _id: { type: 'string', usertype: 'Customer' }, n: 1989 }
+]
+```
+ 
+**Découverte :** la corrélation est **parfaite et exacte** — les **1989** documents avec `birth year` en chaîne correspondent **exactement** aux **1989** usagers `Customer` (Q13), et les **8011** documents avec `birth year` en entier correspondent **exactement** aux **8011** usagers `Subscriber`. Le nombre "sautant aux yeux" est immédiatement reconnaissable en comparant à la Q13 : ce ne sont pas deux populations qui se recoupent partiellement, c'est une **règle métier systématique** — le type du champ `birth year` dépend **entièrement** du type d'abonnement. Une explication plausible : les `Customer` (usagers occasionnels, pass journalier) ne fournissent probablement **jamais** une vraie année de naissance à l'inscription (peut-être une valeur par défaut ou un placeholder textuel type `"\N"` ou une chaîne vide stockée par erreur d'export), alors que les `Subscriber` (abonnés enregistrés) renseignent une vraie valeur numérique lors de leur inscription complète.
+ 
+**Pourquoi `{ "birth year": { $lt: 1950 } }` est silencieusement fausse :** comme vu au Jour 2 (Q5 du Jour 2, sur le champ `year` de `movies`), un opérateur de comparaison numérique comme `$lt` ne compare que des valeurs du **même type BSON**. Les 1989 documents où `birth year` est stocké en **chaîne** sont **automatiquement exclus** de cette comparaison — même si leur valeur textuelle représentait une année plausible de naissance, `$lt: 1950` (un nombre) ne matche jamais une chaîne. La requête ne renvoie **aucune erreur** et semble parfaitement fonctionner, mais elle **ignore silencieusement 1989 documents sur 10 000** (soit tous les `Customer`) — une requête statistique sur les âges des usagers biaiserait automatiquement toute analyse vers la seule population `Subscriber`, sans qu'aucun signal n'alerte de cette exclusion.
+ 
+**Q19.**
+ 
+```javascript
+db.trips.aggregate([
+  { $match: { "birth year": { $type: "int" } } },
+  {
+    $group: {
+      _id: null,
+      age_moyen: { $avg: { $subtract: [2016, "$birth year"] } },
+      n: { $sum: 1 },
+      annee_naissance_min: { $min: "$birth year" }
+    }
+  }
+])
+```
+```javascript
+[
+  {
+    _id: null,
+    age_moyen: 39.85744601173386,
+    n: 8011,
+    annee_naissance_min: 1885
+  }
+]
+```
+ 
+**Âge moyen : 39,86 ans**, sur un effectif de **8011** (uniquement les `birth year` numériques, cf. Q18 — donc uniquement les `Subscriber`).
+ 
+**Âge du plus vieil usager :** né en **1885**, soit **131 ans** en 2016.
+ 
+**Cette valeur est-elle crédible ?** Absolument pas — aucun humain n'a jamais atteint 131 ans (le record mondial vérifié est d'environ 122 ans). C'est manifestement une **valeur aberrante** : soit une erreur de saisie lors de l'inscription (année tronquée, transposition de chiffres), soit une valeur par défaut/sentinelle mal choisie par le système source (par exemple, un champ obligatoire laissé à une valeur arbitraire ancienne quand l'utilisateur ne renseigne pas sa vraie date de naissance).
+ 
+**Que faire en production de ce document :** ne **jamais** le supprimer silencieusement sans traçabilité, mais **l'exclure explicitement** de tout calcul statistique sur l'âge (via un filtre de plage raisonnable, par exemple `birth year` entre 1920 et 2010, en documentant ce choix). Il faudrait aussi **remonter l'anomalie** à l'équipe produit/source de données, car une valeur aussi extrême suggère un problème potentiellement systémique dans le processus d'inscription (pas nécessairement isolé à ce seul document) — une vérification plus large sur la distribution complète des `birth year` serait justifiée avant de considérer le nettoyage comme terminé.
+ 
+**Q20.**
+ 
+```javascript
+db.trips.countDocuments({ tripduration: { $gt: 10800 } })  // > 3 heures
+```
+```
+54
+```
+ 
+```javascript
+db.trips.countDocuments({ tripduration: { $gt: 86400 } })  // > 24 heures
+```
+```
+9
+```
+ 
+```javascript
+db.trips.find({}, { tripduration: 1, usertype: 1, _id: 0 }).sort({ tripduration: -1 }).limit(3)
+```
+```javascript
+[
+  { tripduration: 326222, usertype: 'Subscriber' },
+  { tripduration: 279620, usertype: 'Customer' },
+  { tripduration: 173357, usertype: 'Customer' }
+]
+```
+ 
+**54 trajets** durent plus de 3 heures, dont **9** durent plus de 24 heures.
+ 
+**Les 3 plus longs :** 326 222 s (≈ **90,6 heures**, presque 4 jours), 279 620 s (≈ 77,7 heures), 173 357 s (≈ 48,2 heures) — ces durées expliquent directement l'écart observé en Q14/Q11 : un trajet démarré le 2 janvier et « terminé » seulement le 5 janvier correspond exactement à ce premier trajet de 326 222 secondes.
+ 
+**Explication métier probable :** un trajet de plusieurs jours ne correspond **jamais** à un usage réel de vélo en libre-service — il s'agit presque certainement d'un **vélo non retourné à une station** (vol, oubli, panne du système de verrouillage, ou usager ayant gardé le vélo sans le "clore" correctement dans le système). Le compteur `tripduration` continue alors de s'incrémenter jusqu'au retour effectif du vélo (ou jusqu'à une intervention manuelle de l'opérateur), produisant ces valeurs extrêmes qui n'ont **aucune signification métier réelle** en tant que "durée de trajet".
+ 
+**Q21.**
+ 
+```javascript
+db.trips.aggregate([
+  { $match: { tripduration: { $lte: 10800 } } },
+  { $group: { _id: "$usertype", n: { $sum: 1 }, duree_moyenne: { $avg: "$tripduration" } } }
+])
+```
+```javascript
+[
+  { _id: 'Customer', n: 1948, duree_moyenne: 1717.92659137577 },
+  { _id: 'Subscriber', n: 7998, duree_moyenne: 648.5897724431107 }
+]
+```
+ 
+**(a) Nouvelles moyennes :** Subscriber : **648,59 s** (≈ 10,8 min) ; Customer : **1717,93 s** (≈ 28,6 min).
+ 
+**(b) Pourcentage d'écart avec la Q13 :**
+ 
+| usertype | Moyenne Q13 (brute) | Moyenne Q21 (nettoyée) | Écart |
+|---|---|---|---|
+| Subscriber | 762,36 s | 648,59 s | **−14,9 %** |
+| Customer | 2610,71 s | 1717,93 s | **−34,2 %** |
+ 
+**Les deux populations sont-elles affectées de la même façon ?** Non, très nettement pas — l'écart est **plus de 2 fois plus important** pour les Customer (−34,2 %) que pour les Subscriber (−14,9 %). **Pourquoi :** les usagers `Customer` sont statistiquement bien plus exposés au phénomène des vélos non retournés (Q20) — cohérent avec l'hypothèse métier de la Q13 (usage occasionnel/touristique, moins familier avec la procédure de clôture du trajet, ou plus enclin à garder le vélo plus longtemps sans réaliser les implications). Les `Subscriber`, habitués réguliers du système, commettent proportionnellement moins cette erreur.
+ 
+**(c) Trajets exclus :**
+```
+Total exclus = (8011 − 7998) + (1989 − 1948) = 13 + 41 = 54
+```
+Exactement les **54** trajets de plus de 3 heures identifiés en Q20(a) — cohérence confirmée. Cela représente :
+```
+54 / 10000 × 100 = 0,54 %
+```
+du jeu de données total.
+ 
+**Commentaire sur le rapport entre ce pourcentage et l'écart calculé :** un volume d'exclusion **minuscule** (0,54 % du jeu) produit un **écart massif** sur la moyenne (jusqu'à −34,2 % pour les Customer) — la preuve chiffrée que la moyenne est une statistique **extrêmement sensible aux valeurs extrêmes** (non robuste). Quelques dizaines de documents aberrants suffisent à fausser significativement une moyenne calculée sur des milliers de documents, surtout quand les valeurs aberrantes sont des ordres de grandeur supérieurs à la médiane réelle (un trajet de 326 222 s pèse autant dans la somme qu'environ 500 trajets normaux de 650 s).
+ 
+**(d) Quelle valeur communiquer à la direction, et pourquoi ?** La valeur **nettoyée (Q21)** — 648,59 s pour Subscriber, 1717,93 s pour Customer. La valeur brute de la Q13 est **mathématiquement exacte** mais **trompeuse en pratique** : elle intègre des trajets qui ne représentent pas un "usage" réel du service mais des incidents (vélos non retournés), gonflant artificiellement la perception de la durée typique d'un trajet Citi Bike. Communiquer la valeur nettoyée, **en précisant explicitement le critère d'exclusion utilisé** (trajets > 3h), donne une image bien plus fidèle du comportement réel des usagers.
+ 
+**Q22. `$match` en premier — vraiment ?**
+ 
+**Pipeline A** (`$match` puis `$group`, écrit dans l'ordre "recommandé") :
+```javascript
+db.trips.explain("executionStats").aggregate([
+  { $match: { usertype: "Subscriber" } },
+  { $group: { _id: "$start station id", n: { $sum: 1 } } }
+])
+```
+ 
+**Pipeline B** (`$group` puis `$match`, écrit dans l'ordre "inversé") :
+```javascript
+db.trips.explain("executionStats").aggregate([
+  { $group: { _id: { s: "$start station id", u: "$usertype" }, n: { $sum: 1 } } },
+  { $match: { "_id.u": "Subscriber" } }
+])
+```
+ 
+| Métrique | Pipeline A | Pipeline B |
+|---|---|---|
+| `$cursor.queryPlanner.parsedQuery` | `{ usertype: { '$eq': 'Subscriber' } }` | `{ usertype: { '$eq': 'Subscriber' } }` |
+| `totalDocsExamined` (niveau `$cursor`) | 10000 | 10000 |
+| `nReturned` après `$cursor` | 8011 | 8011 |
+| `nReturned` final (après `$group`) | 459 | 459 |
+ 
+**Les deux plans sont-ils différents ?** **Non — identiques dans leur exécution réelle.** Le point le plus révélateur : dans le Pipeline B, alors que le `$match` est **écrit après** le `$group` dans le code, le `$cursor` (première étape du plan) contient déjà `parsedQuery: { usertype: { '$eq': 'Subscriber' } }` — exactement le même filtre que le Pipeline A. Le nombre de documents examinés (10000, la collection entière — car sans index sur `usertype`, un `COLLSCAN` reste nécessaire, mais avec le filtre déjà appliqué) et le nombre de documents transmis au `$group` (8011) sont **rigoureusement identiques** entre les deux pipelines.
+ 
+**Ce que "aggregation pipeline optimization" signifie ici :** MongoDB analyse le pipeline **dans son ensemble avant de l'exécuter**, et applique des règles de réécriture automatiques. L'une de ces règles reconnaît qu'un `$match` portant sur un champ qui apparaît **identiquement** dans la clé de regroupement d'un `$group` précédent (ici `_id.u` provient directement de `$usertype`, sans transformation) peut être **remonté avant** ce `$group`, car filtrer les documents avant de les regrouper ne change pas le résultat final — mais réduit considérablement le volume de données traité par le `$group`. L'optimiseur a ainsi transformé le Pipeline B en une exécution strictement équivalente au Pipeline A, sans qu'aucune intervention manuelle ne soit nécessaire.
+ 
+**Q23. La limite de l'optimiseur**
+ 
+```javascript
+db.trips.explain("executionStats").aggregate([
+  { $group: { _id: "$start station id", n: { $sum: 1 } } },
+  { $match: { n: { $gt: 50 } } }
+])
+```
+ 
+Résultat clé :
+```javascript
+'$cursor': { queryPlanner: { parsedQuery: {} }, executionStats: { totalDocsExamined: 10000, nReturned: 10000 } }
+'$group': { nReturned: 462 }
+'$match': { n: { '$gt': 50 } }, nReturned: 34 }
+```
+ 
+**Combien de documents traversent le `$group` cette fois ?** **10 000** — la collection **entière**, sans aucune réduction préalable (`parsedQuery: {}` au niveau du `$cursor` confirme qu'aucun filtre n'a été appliqué avant le `$group`).
+ 
+**Pourquoi l'optimiseur ne peut-il rien faire ici ?** Contrairement à la Q22, le champ filtré par le `$match` (`n`) n'**existe pas** dans les documents source — c'est un champ **calculé par le `$group` lui-même** (`$sum: 1`, un comptage cumulé). L'optimiseur ne peut remonter un `$match` avant un `$group` que lorsque le critère de filtre porte sur un champ **déjà présent** dans les documents d'origine (comme `usertype` en Q22) ; il ne peut absolument pas **deviner à l'avance** quels groupes dépasseront le seuil de 50 avant d'avoir réellement exécuté l'agrégation complète — le résultat du `$group` (le nombre de trajets par station) n'existe tout simplement pas avant que le `$group` n'ait traité l'intégralité des documents.
+ 
+**Combien de stations dépassent 50 départs ?** **34 stations** (`nReturned: 34` au niveau du `$match` final).
+ 
+**Règle générale qui en découle :** l'optimiseur d'agrégation MongoDB peut remonter un `$match` avant un `$group` **uniquement** si le critère filtré porte sur un champ **directement issu des documents source** (éventuellement renommé, comme `_id.u` en Q22), **jamais** si le critère porte sur une valeur **calculée pendant** l'agrégation (comme un `$sum`, `$avg`, ou toute autre fonction d'accumulation). Autrement dit : **filtrer avant d'agréger, l'optimiseur s'en charge automatiquement même si on l'écrit dans le mauvais ordre ; mais filtrer sur le résultat d'une agrégation ne peut être fait qu'après elle**, quel que soit l'ordre d'écriture — d'où l'intérêt réel de bien comprendre cette distinction plutôt que de compter aveuglément sur l'optimiseur pour tout corriger.
+ 
+### B3 — Matérialisation et jointure
+ 
+**Q24.**
+ 
+```javascript
+db.trips.aggregate([
+  {
+    $group: {
+      _id: "$start station id",
+      nom: { $first: "$start station name" },
+      position: { $first: "$start station location" },
+      departs: { $sum: 1 }
+    }
+  },
+  { $merge: { into: "stations", whenMatched: "replace" } }
+])
+```
+ 
+```javascript
+db.stations.countDocuments({})
+```
+```
+462
+```
+ 
+```javascript
+db.stations.find().sort({ departs: -1 }).limit(3)
+```
+```javascript
+[
+  { _id: 2006, nom: 'Central Park S & 6 Ave', position: {...}, departs: 114 },
+  { _id: 293, nom: 'Lafayette St & E 8 St', position: {...}, departs: 99 },
+  { _id: 368, nom: 'Carmine St & 6 Ave', position: {...}, departs: 95 }
+]
+```
+ 
+**462 stations** obtenues — cohérent avec le `nReturned: 462` observé dans le `$group` de la Q23 (même critère de regroupement sur `start station id`).
+ 
+**3 premières par nombre de départs :** Central Park S & 6 Ave (114), Lafayette St & E 8 St (99), Carmine St & 6 Ave (95) — exactement le même classement que la Q12, confirmant la cohérence entre les deux approches.
+ 
+**Q25.**
+ 
+**`$out`** : **remplace entièrement** la collection cible — supprime tout son contenu précédent avant d'y écrire le résultat du pipeline. Chaque exécution repart de zéro, sans aucune fusion partielle possible.
+ 
+**`$merge`** : permet un contrôle **fin et incrémental** de l'écriture, avec des stratégies configurables (`whenMatched`: replace/merge/keepExisting/fail/pipeline personnalisé ; `whenNotMatched`: insert/discard/fail). Il peut mettre à jour certains documents existants tout en insérant les nouveaux, sans toucher aux documents non concernés par l'exécution en cours.
+ 
+**Laquelle permet un rafraîchissement quotidien incrémental, et pourquoi ?** **`$merge`** — un tableau de bord rafraîchi chaque matin doit mettre à jour les statistiques existantes sans perdre l'historique ni devoir recalculer l'intégralité de l'agrégation depuis l'origine à chaque exécution. `$out`, en effaçant systématiquement tout, forcerait un recalcul complet à chaque rafraîchissement — un gaspillage de ressources incompatible avec un usage incrémental quotidien.
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: "$start station name", n: { $sum: 1 } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 }
+])
+```
+```javascript
+[
+  { _id: 'Central Park S & 6 Ave', n: 114 },
+  { _id: 'Lafayette St & E 8 St', n: 99 },
+  { _id: 'Carmine St & 6 Ave', n: 95 },
+  { _id: 'Broadway & E 14 St', n: 93 },
+  { _id: 'E 17 St & Broadway', n: 86 }
+]
+```
+ **Q26.**
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: "$end station id", n: { $sum: 1 } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 },
+  { $lookup: { from: "stations", localField: "_id", foreignField: "_id", as: "station" } },
+  { $project: { _id: 0, nom: { $first: "$station.nom" }, arrivees: "$n" } }
+])
+```
+```javascript
+[
+  { nom: 'E 17 St & Broadway', arrivees: 96 },
+  { nom: 'Central Park S & 6 Ave', arrivees: 95 },
+  { nom: 'Broadway & E 14 St', arrivees: 91 },
+  { nom: 'W 21 St & 6 Ave', arrivees: 85 },
+  { nom: 'West St & Chambers St', arrivees: 85 }
+]
+```
+ 
+**Comparaison avec le top 5 des départs (Q12) :**
+ 
+| Rang | Départs (Q12) | Arrivées (Q26) |
+|---|---|---|
+| 1 | Central Park S & 6 Ave (114) | E 17 St & Broadway (96) |
+| 2 | Lafayette St & E 8 St (99) | Central Park S & 6 Ave (95) |
+| 3 | Carmine St & 6 Ave (95) | Broadway & E 14 St (91) |
+| 4 | Broadway & E 14 St (93) | W 21 St & 6 Ave (85) |
+| 5 | E 17 St & Broadway (86) | West St & Chambers St (85) |
+ 
+**Une station apparaît-elle dans les deux ?** Oui, **trois stations** sont communes aux deux classements : **Central Park S & 6 Ave**, **Broadway & E 14 St**, et **E 17 St & Broadway** — bien que leur rang diffère légèrement entre départs et arrivées.
+ 
+**Que peut signaler une station qui reçoit beaucoup plus de vélos qu'elle n'en émet ?** Un déséquilibre structurel entre arrivées et départs indique un **flux net de vélos vers cette station**, sans retour équivalent — typiquement une zone d'attraction (bureaux, point touristique, zone de destination du matin) qui accumule des vélos au fil de la journée. Opérationnellement, cela signale un besoin de **rééquilibrage manuel** par l'opérateur (camions redistribuant les vélos vers les stations déficitaires), sans quoi la station finirait par **saturer** (plus de place pour garer un vélo) pendant que d'autres stations, à l'inverse, se retrouveraient **vides** (aucun vélo disponible pour un usager qui souhaite en emprunter un).
+ 
+### B4 — Index géospatial 2dsphere
+ 
+**Point de référence :** Times Square, `[-73.9855, 40.7580]`.
+ 
+**Q27.**
+ 
+```javascript
+db.trips.find({ "start station location": { $near: {
+  $geometry: { type: "Point", coordinates: [-73.9855, 40.7580] }, $maxDistance: 500 } } })
+```
+```
+Uncaught:
+MongoServerError[NoQueryExecutionPlans]: error processing query: ns=citibike.trips
+Tree: GEONEAR field=start station location maxdist=500 isNearSphere=0
+planner returned error :: caused by :: unable to find index for $geoNear query
+```
+ 
+**Que dit exactement l'erreur ?** MongoDB refuse **catégoriquement** d'exécuter la requête, avec le code `NoQueryExecutionPlans` — littéralement "aucun plan d'exécution possible" — et un message explicite : `unable to find index for $geoNear query`.
+ 
+**Pourquoi un index est-il obligatoire ici, alors qu'il est seulement conseillé pour une requête classique ?** Une requête classique sans index reste **exécutable**, simplement moins performante (`COLLSCAN`, parcours complet mais fonctionnel). Une requête `$near` (ou tout opérateur `$geoNear`), en revanche, a besoin d'un **index géospatial** (`2dsphere` ou `2d`) pour son fonctionnement même : l'algorithme de recherche par proximité s'appuie sur la structure interne de l'index (qui organise les points selon une hiérarchie géographique, comme un quadtree ou une courbe de Hilbert) pour trouver efficacement les points les plus proches **sans avoir à calculer la distance entre le point de référence et chacun des documents un par un**. Sans cette structure, MongoDB n'a **littéralement aucun moyen algorithmique** de répondre à "quels sont les points les plus proches, triés par distance croissante" — contrairement à un simple filtre d'égalité ou de plage, qui peut toujours être évalué (lentement) par un balayage complet.
+ 
+**Q28.**
+ 
+```javascript
+db.trips.createIndex({ "start station location": "2dsphere" })
+```
+ 
+```javascript
+db.trips.find({ "start station location": { $near: {
+  $geometry: { type: "Point", coordinates: [-73.9855, 40.7580] }, $maxDistance: 500 } } })
+```
+ 
+**Combien de résultats ?**
+```javascript
+db.trips.find({ "start station location": { $near: {...} } }).count()
+```
+```
+148
+```
+ 
+**5 premiers noms de station, dans l'ordre :** d'après l'extrait des résultats (documents dans l'ordre retourné) :
+1. **W 45 St & 6 Ave**
+2. **W 45 St & 6 Ave** *(même station, plusieurs trajets)*
+3. **W 45 St & 6 Ave**
+4. **W 45 St & 6 Ave**
+5. **W 45 St & 8 Ave**
+**Dans quel ordre `$near` les renvoie-t-il ?** Par **distance croissante** au point de référence (Times Square) — les documents dont `start station location` est la plus proche apparaissent en premier. Ici, "W 45 St & 6 Ave" (coordonnées `[-73.98291153, 40.7568001]`) est la station la plus proche de Times Square parmi celles trouvées, d'où sa présence en tête des résultats, suivie par "W 45 St & 8 Ave" légèrement plus éloignée.
+ 
+**Q29.**
+ 
+```javascript
+db.trips.countDocuments({ "start station location": { $near: {
+  $geometry: { type: "Point", coordinates: [-73.9855, 40.7580] }, $maxDistance: 500 } } })
+```
+```
+MongoServerError[Location5626500]: $geoNear, $near, and $nearSphere are not allowed
+in this context, as these operators require sorting geospatial data. If you do not
+need sort, consider using $geoWithin instead.
+```
+ 
+**Explication de l'erreur :** `countDocuments()` est implémenté en interne comme une **agrégation** (`$match` + `$group`), et `$near` (comme `$geoNear`/`$nearSphere`) **exige un tri** par distance croissante — un tri sans aucun sens pour un simple comptage, où l'ordre des documents est indifférent. MongoDB refuse cette incompatibilité et suggère lui-même l'alternative : `$geoWithin`, qui ne trie pas, se contentant de tester l'appartenance à une zone.
+ 
+**Requêtes avec `$geoWithin` + `$centerSphere`** (rayon en radians = distance en km / 6378,1, soit distance en m / 6378100) :
+ 
+```javascript
+db.trips.countDocuments({
+  "start station location": { $geoWithin: { $centerSphere: [[-73.9855, 40.7580], 500 / 6378100] } }
+})
+```
+```
+148
+```
+ 
+```javascript
+db.trips.countDocuments({
+  "start station location": { $geoWithin: { $centerSphere: [[-73.9855, 40.7580], 1000 / 6378100] } }
+})
+```
+```
+774
+```
+ 
+**148 trajets** partent à moins de **500 m** de Times Square (cohérent avec le résultat obtenu via `$near` en Q28), et **774 trajets** partent à moins de **1000 m**.
+ 
+**Q30.**
+ 
+```javascript
+db.stations.createIndex({ position: "2dsphere" })
+```
+ 
+```javascript
+db.stations.aggregate([
+  {
+    $geoNear: {
+      near: { type: "Point", coordinates: [-73.9855, 40.7580] },
+      distanceField: "distance",
+      maxDistance: 1000,
+      spherical: true
+    }
+  },
+  { $project: { _id: 0, nom: 1, distance: { $round: ["$distance", 0] }, departs: 1 } }
+])
+```
+ 
+Extrait des premiers résultats (triés par distance croissante) :
+```javascript
+[
+  { nom: 'W 45 St & 6 Ave', departs: 4, distance: 256 },
+  { nom: 'W 45 St & 8 Ave', departs: 33, distance: 298 },
+  { nom: 'Broadway & W 49 St', departs: 24, distance: 310 },
+  ...
+]
+```
+ 
+**Combien de stations ?**
+```javascript
+db.stations.aggregate([
+  { $geoNear: { near: {...}, distanceField: "distance", maxDistance: 1000, spherical: true } },
+  { $count: "nombre_stations" }
+])
+```
+```javascript
+[ { nombre_stations: 34 } ]
+```
+**34 stations** au total dans un rayon d'1 km autour de Times Square.
+ 
+**Station la plus proche : "W 45 St & 6 Ave"**, à **256 mètres** de Times Square (cohérent avec les Q28/Q29, où cette même station apparaissait déjà en tête des résultats `$near`/`$geoWithin`).
+ 
+**Pourquoi `$geoNear` doit être le premier stage du pipeline :** `$geoNear` a besoin d'utiliser **directement l'index géospatial** de la collection source pour calculer efficacement les distances et trier les résultats — il ne peut opérer que sur les documents **originaux** de la collection, pas sur des documents déjà transformés par des stages précédents (qui auraient pu, par exemple, supprimer ou modifier le champ de position, rendant l'index inutilisable pour ce stage). C'est une contrainte technique similaire à celle de `$match` avec un index classique (Jour 2, règle ESR) : pour bénéficier d'un index, l'opérateur qui l'exploite doit être placé là où l'index est encore directement applicable — en tête de pipeline, avant toute transformation.
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: "$start station name", n: { $sum: 1 } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 }
+])
+```
+```javascript
+[
+  { _id: 'Central Park S & 6 Ave', n: 114 },
+  { _id: 'Lafayette St & E 8 St', n: 99 },
+  { _id: 'Carmine St & 6 Ave', n: 95 },
+  { _id: 'Broadway & E 14 St', n: 93 },
+  { _id: 'E 17 St & Broadway', n: 86 }
+]
+```
+ ### B5 — Diagnostic
+ 
+**Q31.**
+ 
+**(a) Avant tout index :**
+```javascript
+db.trips.find({ "start station id": 476 }).explain("executionStats")
+```
+ 
+| Métrique | Valeur |
+|---|---|
+| stage | COLLSCAN |
+| totalDocsExamined | 10000 |
+| nReturned | 36 |
+ 
+**(b) Après création de l'index :**
+```javascript
+db.trips.createIndex({ "start station id": 1 })
+```
+```javascript
+db.trips.find({ "start station id": 476 }).explain("executionStats")
+```
+ 
+| Métrique | Valeur |
+|---|---|
+| stage | FETCH → IXSCAN |
+| totalKeysExamined | 36 |
+| totalDocsExamined | 36 |
+| nReturned | 36 |
+ 
+**(c) Calcul des ratios :**
+```
+Avant : 10000 / 36 ≈ 277,8
+Après : 36 / 36 = 1
+```
+ 
+**Valeur idéalement visée :** **1** — chaque document examiné correspond exactement à un document retourné, aucun travail "gâché". C'est exactement ce qu'on obtient après l'index.
+ 
+**Pourquoi ne l'atteint-on presque jamais sans projection ?** Le ratio de **1** mesuré ici concerne `totalDocsExamined`/`nReturned`, atteint grâce à l'index qui permet de **localiser directement** les documents pertinents sans en examiner d'autres. Mais ce ratio parfait sur le **nombre de documents** ne dit rien du **volume de données réellement transféré** : sans projection, chaque document retourné inclut **tous ses champs**, même ceux dont l'application n'a pas besoin — un gaspillage de bande passante et de mémoire qui n'apparaît pas dans ce ratio simple. Une **projection** (`{ "start station id": 1, _id: 0 }`) permettrait en plus d'obtenir potentiellement une **requête couverte** (*covered query*, `PROJECTION_COVERED`), où même le `FETCH` du document complet devient inutile car l'index contient déjà toutes les données demandées — un niveau d'optimisation supplémentaire que ce test simple n'exploite pas encore.
+ 
+**Q32.**
+ 
+```javascript
+db.setProfilingLevel(1, { slowms: 0 })
+```
+ 
+```javascript
+db.trips.find({ "end station name": "W 52 St & 9 Ave" }).toArray()
+db.trips.aggregate([{ $group: { _id: "$usertype", n: { $sum: 1 } } }]).toArray()
+```
+ 
+```javascript
+db.setProfilingLevel(0)
+```
+ 
+```javascript
+db.system.profile.find({}, { op: 1, ns: 1, millis: 1, planSummary: 1, _id: 0 }).sort({ ts: 1 })
+```
+```javascript
+[
+  { op: 'query', ns: 'citibike.trips', millis: 6, planSummary: 'COLLSCAN' },
+  { op: 'command', ns: 'citibike.trips', millis: 31, planSummary: 'COLLSCAN' }
+]
+```
+ 
+**Combien d'entrées ?** **2 entrées** — une par opération exécutée pendant la fenêtre de profiling (le `find` et l'`aggregate`).
+ 
+**Que vaut `planSummary`, et qu'est-ce que cela apprend ?** `planSummary: 'COLLSCAN'` pour les **deux** opérations — ni le `find` sur `"end station name"` (champ non indexé), ni l'agrégation `$group` sur `usertype` (champ non indexé non plus) n'ont pu bénéficier d'un index, forçant un parcours complet de la collection dans les deux cas. Le profiler révèle ainsi, de façon **passive et rétrospective**, exactement les mêmes informations qu'un `explain()` aurait données **prospectivement** sur ces mêmes requêtes — mais l'avantage du profiler est de capturer **automatiquement** toutes les opérations réellement exécutées en production, sans qu'il faille deviner à l'avance quelles requêtes analyser.
+ 
+**Q33.**
+ 
+**Les trois niveaux de profiling :**
+- **Niveau 0** : profiler désactivé (aucune capture).
+- **Niveau 1** : capture uniquement les opérations dépassant un seuil `slowms` (défaut 100 ms).
+- **Niveau 2** : capture **toutes** les opérations, sans exception.
+**Niveau recommandé en production, et `slowms` :** **Niveau 1**, avec un `slowms` ajusté au contexte métier (typiquement 100-200 ms pour une application transactionnelle classique ; potentiellement abaissé à 50 ms pour détecter proactivement des dégradations sur une base très sollicitée). Le niveau 0 ne donnerait aucune visibilité, et le niveau 2 génère un volume de données ingérable pour un usage permanent.
+ 
+**Deux risques du niveau 2 sur une base chargée :**
+1. **Surcharge de performance** : chaque opération, même triviale, doit être journalisée — un coût CPU/IO cumulé non négligeable à très fort débit.
+2. **Saturation rapide de `system.profile`** : cette collection étant capped (taille fixe), un volume d'écriture massif (niveau 2) écrase très rapidement les entrées les plus anciennes, réduisant la fenêtre d'historique exploitable à quelques minutes seulement sur une base très active.
+**Conséquence de `system.profile` étant capped** (`db.system.profile.stats().capped` → `true`) : comme toute collection capped, son comportement est **circulaire** — une fois pleine, les entrées les plus anciennes sont automatiquement écrasées, sans intervention manuelle. Cela garantit un espace disque borné, mais implique qu'aucun historique de profiling n'est garanti sur le long terme sans export régulier vers un système de stockage externe.
+ 
+**Q34.**
+ 
+```javascript
+db.system.profile.find({
+  "planSummary": "COLLSCAN",
+  "millis": { $gt: 100 }
+}, { op: 1, ns: 1, millis: 1, planSummary: 1, ts: 1, _id: 0 }).sort({ millis: -1 })
+```
+ 
+Cette requête isole précisément les opérations **les plus problématiques** : celles qui à la fois **n'utilisent aucun index** (`COLLSCAN`) **et** dépassent un seuil de durée significatif (ici `N = 100` ms, à ajuster selon le contexte). C'est exactement le type de requête qu'on placerait dans un tableau de bord de production pour repérer en un coup d'œil les candidates prioritaires à l'optimisation (création d'index manquant, réécriture de requête) — combiner les deux critères (pas d'index + lenteur) évite de se noyer dans des `COLLSCAN` rapides et sans impact réel sur des petites collections.
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: "$start station name", n: { $sum: 1 } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 }
+])
+```
+```javascript
+[
+  { _id: 'Central Park S & 6 Ave', n: 114 },
+  { _id: 'Lafayette St & E 8 St', n: 99 },
+  { _id: 'Carmine St & 6 Ave', n: 95 },
+  { _id: 'Broadway & E 14 St', n: 93 },
+  { _id: 'E 17 St & Broadway', n: 86 }
+]
+```
+
+## Partie C — Réflexion
+ 
+**R1. Le tableau de bord quotidien**
+ 
+**Architecture proposée :** plutôt que de recalculer les agrégations complexes (top stations, répartitions, durées moyennes) à **chaque affichage** du tableau de bord, on matérialise les résultats **une fois par jour**, tôt le matin, via un job planifié qui exécute les pipelines d'agrégation (comme la Q24) et écrit leurs résultats dans des collections dérivées (`stations`, ou d'autres collections de synthèse selon les métriques voulues) grâce à **`$merge`** — permettant une mise à jour incrémentale sans tout recalculer depuis zéro à chaque fois. Ces collections dérivées sont ensuite **indexées** selon les besoins d'affichage (par exemple un index sur `departs` pour trier rapidement le tableau de bord), et le **profiler** reste actif en continu (niveau 1) pour détecter toute dérive de performance sur ces requêtes de lecture quotidiennes.
+ 
+**Chiffrage du gain :** l'agrégation complète sur `trips` (Q23) examine **10 000 documents** (`totalDocsExamined`) à chaque exécution. La collection dérivée `stations` (Q24) n'en contient que **462**. Le rapport :
+```
+10000 / 462 ≈ 21,6×
+```
+Consulter le tableau de bord depuis `stations` plutôt que de relancer l'agrégation complète sur `trips` à chaque affichage réduit le volume de données à parcourir d'un facteur **~21,6×** — un gain d'autant plus significatif que le volume de `trips` continuerait de croître avec le temps (des millions de trajets en production), alors que le nombre de stations reste **stable et borné** (le nombre de stations physiques d'un réseau de vélos en libre-service évolue très lentement).
+ 
+**Compromis accepté :** la fraîcheur des données. Le tableau de bord affiche des statistiques figées au moment du dernier rafraîchissement (6h du matin), pas en temps réel — un décalage de plusieurs heures est accepté en échange d'une consultation quasi instantanée tout au long de la journée. C'est un compromis raisonnable pour un usage de reporting/pilotage (pas pour une décision opérationnelle immédiate, comme savoir si un vélo est disponible maintenant à telle station).
+ 
+**R2. La règle d'écriture des pipelines — vérifiée**
+ 
+**Règle formulée en trois phrases, à partir des Q22 et Q23 :**
+1. L'optimiseur d'agrégation peut remonter un `$match` avant un `$group` (ou tout autre stage transformateur) **uniquement** lorsque le champ filtré provient **directement et sans altération** des documents source, même si le pipeline est écrit dans un ordre différent (Q22).
+2. Il **ne peut rien faire** lorsque le critère de filtre porte sur une valeur **calculée pendant** l'agrégation (comme le résultat d'un `$sum`), car cette valeur n'existe tout simplement pas avant l'exécution complète du stage qui la produit (Q23).
+3. Filtrer avant de transformer, l'optimiseur s'en charge automatiquement même écrit dans le mauvais ordre ; mais filtrer sur le résultat d'une transformation ne peut être fait qu'après elle, et filtrer sur un champ **qui n'existe plus** après une transformation antérieure produit un résultat silencieusement faux, pas une erreur.
+**Test du troisième cas — `$match` après un `$project` qui supprime le champ filtré :**
+ 
+```javascript
+db.trips.explain("executionStats").aggregate([
+  { $project: { usertype: 0 } },
+  { $match: { usertype: "Subscriber" } }
+])
+```
+ 
+Résultat clé :
+```javascript
+'$cursor': { queryPlanner: { parsedQuery: {} }, executionStats: { nReturned: 10000 } }
+'$match': { usertype: { '$eq': 'Subscriber' } }, nReturned: 0 }
+```
+ 
+**L'optimiseur remonte-t-il le `$match` cette fois ?** **Non** — `parsedQuery: {}` au niveau du `$cursor` confirme qu'aucun filtre n'a été poussé avant le `$project`. Les 10 000 documents traversent intégralement le `$project` (qui **supprime** le champ `usertype`), puis le `$match` tente de filtrer sur ce champ **désormais inexistant**.
+ 
+**Ce que ce troisième cas apprend sur la frontière exacte de ce que l'optimiseur sait faire :** le résultat est **encore plus grave qu'un simple manque d'optimisation** — le `$match` final renvoie **`nReturned: 0`**, soit **zéro document**, silencieusement. Comme le champ `usertype` n'existe plus dans les documents à ce stade du pipeline, la comparaison `{ usertype: { $eq: "Subscriber" } }` ne matche **jamais rien** (un champ absent n'est jamais égal à une valeur non-null). Ce n'est pas une erreur signalée — la requête s'exécute sans problème et retourne un résultat vide, qui pourrait facilement passer pour "il n'y a aucun Subscriber" plutôt que pour ce que c'est réellement : une **erreur de conception du pipeline**. La frontière de l'optimiseur n'est donc pas seulement "il ne peut pas optimiser certains cas" — c'est aussi qu'**il ne protège en rien contre des pipelines syntaxiquement valides mais sémantiquement incohérents**, où l'ordre des stages peut rendre un filtre totalement inopérant sans qu'aucun signal d'alerte ne soit levé.
+ 
+```javascript
+db.trips.aggregate([
+  { $group: { _id: "$start station name", n: { $sum: 1 } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 }
+])
+```
+```javascript
+[
+  { _id: 'Central Park S & 6 Ave', n: 114 },
+  { _id: 'Lafayette St & E 8 St', n: 99 },
+  { _id: 'Carmine St & 6 Ave', n: 95 },
+  { _id: 'Broadway & E 14 St', n: 93 },
+  { _id: 'E 17 St & Broadway', n: 86 }
+]
+```
  
